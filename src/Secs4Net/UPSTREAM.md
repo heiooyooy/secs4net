@@ -50,6 +50,11 @@ Protocol behavior (`HsmsConnection.cs`, `PipeDecoder.cs`):
 
 Other:
 
+- Received primary and secondary messages expose the original ReceivedHeader and the TCP
+  connection's LinkToken, captured before channel delivery. HsmsConnection.LinkToken exposes
+  the same lifetime to senders. This lets applications scope deferred errors to their link
+  and copy MHEAD without relying on logging callbacks (E37 §§6.5, 9.4.2.1).
+
 - `Item.DecodeFromFullBuffer` stops at 256 nested List levels (`Item.MaxListNestingDepth`). Decoding
   recurses per level, so a deeper text would otherwise end the process with a stack overflow; the
   failure closes the connection like any other invalid text. SEMI E5 sets no nesting maximum.
@@ -61,11 +66,11 @@ Other:
   could not be told apart from an SxF0 or S9Fx reply.
 - `SecsGem`: the S9F1 guard for an unrecognized Device ID now exempts only S9F1 itself (upstream
   exempted every message with F = 1 or S = 9).
-- `PipeDecoder` is internal; `ISecsConnection.GetDataMessages` yields `DecodedMessage`. The public
-  `HsmsConnection` / `SecsGem` API is unchanged. Header checks read the raw bytes that 3.1.0's
+- `PipeDecoder` is internal; `ISecsConnection.GetDataMessages` yields `DecodedMessage`. Header
+  checks read the raw bytes that 3.1.0's
   `MessageHeader` (an inline array) holds.
 
-Apart from those changes, Item encoding and decoding, `SecsMessage`, `SecsGemOptions` and the reply-matching
+Apart from those changes, Item encoding and decoding, `SecsGemOptions` and the reply-matching
 in `SecsGem` remain upstream code.
 
 ## Updating upstream

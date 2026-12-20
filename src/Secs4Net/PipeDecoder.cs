@@ -7,7 +7,7 @@ namespace Secs4Net;
 /// <summary>
 /// One HSMS message as received: its header and, for a data message with text, the decoded root item.
 /// </summary>
-internal readonly record struct DecodedMessage(MessageHeader Header, Item? RootItem);
+internal readonly record struct DecodedMessage(MessageHeader Header, Item? RootItem, CancellationToken LinkToken = default);
 
 /// <summary>
 /// Raised when the received byte stream breaks a rule of SEMI E37 / E37.1 that does not depend on the

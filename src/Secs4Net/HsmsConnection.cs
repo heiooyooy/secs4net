@@ -72,6 +72,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         });
 
     private HsmsLink? _link;
+
+    /// <summary>Lifetime of this TCP connection, distinct even across selections on one stack.</summary>
+    public CancellationToken LinkToken => Volatile.Read(ref _link)?.Cancellation ?? new CancellationToken(true);
     private Task _connectionLoop = Task.CompletedTask;
     private Task _linkTestLoop = Task.CompletedTask;
     private int _started;
@@ -330,7 +333,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
 
-            await _dataMessageChannel.Writer.WriteAsync(message, link.Cancellation).ConfigureAwait(false);
+            await _dataMessageChannel.Writer.WriteAsync(message with { LinkToken = link.Cancellation }, link.Cancellation).ConfigureAwait(false);
             return;
         }
 

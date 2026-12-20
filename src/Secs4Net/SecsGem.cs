@@ -65,7 +65,7 @@ public sealed class SecsGem : ISecsGem, IDisposable
             var cancellationToken = _cancellationSourceForDataMessageProcessing.Token;
             await foreach (var message in _hsmsConnector.GetDataMessages(cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                await ProcessDataMessageAsync(message.Header, message.RootItem, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                await ProcessDataMessageAsync(message, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
             }
         });
     }
@@ -127,10 +127,14 @@ public sealed class SecsGem : ISecsGem, IDisposable
     public IAsyncEnumerable<PrimaryMessageWrapper> GetPrimaryMessageAsync(CancellationToken cancellation = default)
         => _primaryMessageChannel.Reader.ReadAllAsync(cancellation);
 
-    private async Task ProcessDataMessageAsync(MessageHeader header, Item? rootItem, CancellationToken cancellation)
+    private async Task ProcessDataMessageAsync(DecodedMessage received, CancellationToken cancellation)
     {
+        var header = received.Header;
+        var rootItem = received.RootItem;
         var msg = new SecsMessage(header.S, header.F, header.ReplyExpected)
         {
+            ReceivedHeader = header,
+            LinkToken = received.LinkToken,
             SecsItem = rootItem,
         };
 

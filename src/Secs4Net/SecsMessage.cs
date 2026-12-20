@@ -19,6 +19,12 @@ public sealed class SecsMessage : IDisposable
     /// </summary>
     public bool ReplyExpected { get; internal set; }
 
+    /// <summary>Original HSMS header for a received message, including its system bytes.</summary>
+    public MessageHeader? ReceivedHeader { get; init; }
+
+    /// <summary>Cancelled when the TCP connection that received this message closes.</summary>
+    public CancellationToken LinkToken { get; init; }
+
     public string? Name { get; set; }
 
     /// <summary>

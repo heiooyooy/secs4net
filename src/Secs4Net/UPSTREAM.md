@@ -54,6 +54,13 @@ Other:
   connection's LinkToken, captured before channel delivery. HsmsConnection.LinkToken exposes
   the same lifetime to senders. This lets applications scope deferred errors to their link
   and copy MHEAD without relying on logging callbacks (E37 §§6.5, 9.4.2.1).
+- `PrimaryMessageWrapper.TryReplyAsync`, `SecsGem`'s automatic `S9F1` reply for an unrecognized
+  Device ID, and `SecsGem.SendOnLinkAsync` bind sends atomically to the originating `HsmsLink`
+  identified by `LinkToken` (E37 §§6.5, 8.2.6.8, 9.4.1). A send whose link has closed or been
+  replaced never writes onto a replacement connection and cancels with the originating `LinkToken`
+  (both before and during socket writes). `SecsGem.SendDataMessageAsync` no longer calls
+  `ISecsConnection.Reconnect()` on `SocketException` because `HsmsConnection` already closes the
+  exact failing link; this avoids tearing down a replacement connection after a stale send error.
 
 - `Item.DecodeFromFullBuffer` stops at 256 nested List levels (`Item.MaxListNestingDepth`). Decoding
   recurses per level, so a deeper text would otherwise end the process with a stack overflow; the

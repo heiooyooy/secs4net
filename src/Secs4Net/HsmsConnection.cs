@@ -576,21 +576,31 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     /// </summary>
     private void CloseLink(HsmsLink link, string reason)
     {
-        lock (_stateGate)
+        var shouldClose = false;
+        try
         {
-            if (!link.TryBeginClose())
+            lock (_stateGate)
             {
-                return;
-            }
+                if (!link.TryBeginClose())
+                {
+                    return;
+                }
 
-            _logger.Error($"Closing HSMS connection: {reason}");
-            if (ReferenceEquals(Volatile.Read(ref _link), link))
-            {
-                ChangeState(ConnectionState.Retry);
+                shouldClose = true;
+                _logger.Error($"Closing HSMS connection: {reason}");
+                if (ReferenceEquals(Volatile.Read(ref _link), link))
+                {
+                    ChangeState(ConnectionState.Retry);
+                }
             }
         }
-
-        link.Close();
+        finally
+        {
+            if (shouldClose)
+            {
+                link.Close();
+            }
+        }
     }
 
     private void SetStateWithoutLink(ConnectionState state)
@@ -624,6 +634,40 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     }
 
     /// <summary>
+    /// Writes a frame only if the active connection is still the exact TCP/IP link identified by
+    /// <paramref name="linkToken"/> (SEMI E37 §§6.5, 8.2.6.8, 9.4.1). Never writes to a replacement
+    /// link, and surfaces closure of that link as cancellation of <paramref name="linkToken"/>.
+    /// </summary>
+    async Task ISecsConnection.SendOnLinkAsync(
+        ReadOnlyMemory<byte> buffer,
+        CancellationToken linkToken,
+        CancellationToken cancellation)
+    {
+        linkToken.ThrowIfCancellationRequested();
+        cancellation.ThrowIfCancellationRequested();
+
+        var link = Volatile.Read(ref _link);
+        if (link is null || link.Cancellation != linkToken)
+        {
+            linkToken.ThrowIfCancellationRequested();
+            throw new SecsException("The originating HSMS connection is no longer active.");
+        }
+
+        if (link.IsClosing)
+        {
+            await link.Closed.ConfigureAwait(false);
+            linkToken.ThrowIfCancellationRequested();
+        }
+
+        if (!link.IsSelected)
+        {
+            throw new SecsException("Device is not selected");
+        }
+
+        await SendFrameOnLinkAsync(link, buffer, cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Writes one whole frame to the connection's socket. A failed or cancelled write may have left part of
     /// the frame on the stream, so it closes the connection rather than let the next frame follow it.
     /// </summary>
@@ -632,9 +676,96 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         await _sendLock.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
+            cancellation.ThrowIfCancellationRequested();
+            if (link.IsClosing)
+            {
+                throw new SocketException((int)SocketError.NotConnected);
+            }
+
+            await WriteFrameLockedAsync(link, buffer, cancellation).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseSendLock();
+        }
+    }
+
+    private async Task SendFrameOnLinkAsync(HsmsLink link, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    {
+        var linkToken = link.Cancellation;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(linkToken, cancellation);
+        var writeToken = linked.Token;
+
+        try
+        {
+            await _sendLock.WaitAsync(writeToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (linkToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(linkToken);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellation);
+        }
+        catch (ObjectDisposedException) when (linkToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(linkToken);
+        }
+
+        var awaitLinkClose = false;
+        try
+        {
+            if (link.IsClosing)
+            {
+                awaitLinkClose = true;
+            }
+            else if (!link.IsSelected)
+            {
+                throw new SecsException("Device is not selected");
+            }
+            else
+            {
+                await WriteFrameLockedAsync(link, buffer, writeToken).ConfigureAwait(false);
+                return;
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellation);
+        }
+        catch (Exception) when (link.IsClosing)
+        {
+            // CloseLink has begun (either externally or because WriteFrameLockedAsync failed on a
+            // broken socket). Release _sendLock first, then await link.Closed so linkToken is
+            // guaranteed cancelled before throwing OCE(linkToken).
+            awaitLinkClose = true;
+        }
+        finally
+        {
+            ReleaseSendLock();
+        }
+
+        if (awaitLinkClose)
+        {
+            await link.Closed.ConfigureAwait(false);
+            linkToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task WriteFrameLockedAsync(HsmsLink link, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        try
+        {
             while (!buffer.IsEmpty)
             {
                 var length = await link.Socket.SendAsync(buffer, SocketFlags.None, cancellation).ConfigureAwait(false);
+                if (length == 0)
+                {
+                    throw new SocketException((int)SocketError.ConnectionReset);
+                }
+
                 buffer = buffer[length..];
             }
         }
@@ -647,9 +778,16 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
             throw;
         }
-        finally
+    }
+
+    private void ReleaseSendLock()
+    {
+        try
         {
             _sendLock.Release();
+        }
+        catch (ObjectDisposedException) when (IsDisposed)
+        {
         }
     }
 

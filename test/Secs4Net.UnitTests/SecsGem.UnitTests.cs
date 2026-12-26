@@ -240,6 +240,79 @@ public class SecsGemUnitTests
         Assert.Equal(link, cancelled.CancellationToken);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task MatchedReplySurvivesImmediateCancellation(bool abort, bool closeLink)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var caller = new CancellationTokenSource();
+        using var gem = new SecsGem(OptionsActive, _pipeConnection1, Substitute.For<ISecsGemLogger>());
+        using var peer = new SecsGem(OptionsPassive, _pipeConnection2, Substitute.For<ISecsGemLogger>());
+        ISecsConnection connection = _pipeConnection1;
+        Action cancel = closeLink ? connection.Reconnect : caller.Cancel;
+        using var request = new SecsMessage(6, 11);
+        var sending = gem.SendOnLinkAsync(request, _pipeConnection1.LinkToken, caller.Token, cancel);
+        var incoming = await peer.GetPrimaryMessageAsync(budget.Token).FirstAsync(budget.Token);
+        using var primary = incoming.PrimaryMessage;
+        using var answer = abort ? new SecsMessage(6, 0) : new SecsMessage(6, 12) { SecsItem = B(0) };
+        Assert.True(await incoming.TryReplyAsync(answer, budget.Token));
+
+        if (abort)
+        {
+            var failure = await Assert.ThrowsAsync<SecsException>(() => sending.WaitAsync(budget.Token));
+            using var rejection = failure.SecsMessage;
+            Assert.Equal(Resources.SxF0, failure.Message);
+        }
+        else
+        {
+            using var reply = await sending.WaitAsync(budget.Token);
+            Assert.Equal(12, reply.F);
+            Assert.Equal(0, reply.SecsItem!.FirstValue<byte>());
+        }
+    }
+
+    [Fact]
+    public async Task OnlyTheWinningReplySignalsBeforeTheFollowingPrimary()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var gem = new SecsGem(OptionsActive, _pipeConnection1, Substitute.For<ISecsGemLogger>());
+        ISecsConnection peer = _pipeConnection2;
+        await using var frames = peer.GetDataMessages(budget.Token).GetAsyncEnumerator();
+        using var request = new SecsMessage(1, 13);
+        var matched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sending = gem.SendOnLinkAsync(request, _pipeConnection1.LinkToken, budget.Token, matched.SetResult);
+        Assert.True(await frames.MoveNextAsync());
+        var id = frames.Current.Header.Id;
+        await using var received = gem.GetPrimaryMessageAsync(budget.Token).GetAsyncEnumerator();
+
+        async Task<long> SendReplyAndQuery(int systemBytes)
+        {
+            using var replyFrame = new ArrayPoolBufferWriter<byte>();
+            using var queryFrame = new ArrayPoolBufferWriter<byte>();
+            using var ack = new SecsMessage(1, 14, false) { SecsItem = L(B(0), L()) };
+            using var query = new SecsMessage(1, 3);
+            SecsGem.EncodeMessage(ack, systemBytes, 0, replyFrame);
+            SecsGem.EncodeMessage(query, 42, 0, queryFrame);
+            byte[] coalesced = [.. replyFrame.WrittenSpan, .. queryFrame.WrittenSpan];
+            await _toActive.WriteAsync(coalesced, budget.Token);
+            Assert.True(await received.MoveNextAsync());
+            using var primary = received.Current.PrimaryMessage;
+            Assert.Equal(3, primary.F);
+            return primary.ReceiveSequence;
+        }
+
+        var before = await SendReplyAndQuery(id + 1);
+        Assert.False(matched.Task.IsCompleted);
+        var after = await SendReplyAndQuery(id);
+        Assert.True(matched.Task.IsCompletedSuccessfully);
+        using var reply = await sending.WaitAsync(budget.Token);
+        Assert.Equal(14, reply.F);
+        Assert.True(before < reply.ReceiveSequence && reply.ReceiveSequence < after);
+    }
+
     [Fact]
     public async Task ReceivedLengthIncludesTheOriginalItemHeader()
     {

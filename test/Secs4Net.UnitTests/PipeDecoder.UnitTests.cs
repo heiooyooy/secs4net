@@ -1,6 +1,7 @@
 ﻿using CommunityToolkit.HighPerformance.Buffers;
 using FluentAssertions;
 using System;
+using System.Buffers;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Threading.Tasks;
@@ -74,97 +75,60 @@ public class PipeDecoderUnitTests
     public async Task Message_Can_Decode_From_Full_Buffer()
     {
         var messageIds = Enumerable.Range(start: 10001, count: 4).ToArray();
-        using var buffer = new ArrayPoolBufferWriter<byte>();
-
-        foreach (var id in messageIds)
-        {
-            SecsGem.EncodeMessage(message, id, deviceId: 0, buffer);
-        }
-        var encodedBytes = buffer.WrittenMemory;
+        var encodedBytes = EncodeMessages(messageIds);
 
         var pipe = new Pipe();
-        var decoder = new PipeDecoder(pipe.Reader, pipe.Writer);
-
-        _ = Task.Run(() =>
-        {
-            Func<Task> act = () => decoder.StartAsync(default);
-            act.Should().NotThrowAsync();
-        });
-
-        await decoder.Input.WriteAsync(encodedBytes);
-
-        var decodeMessages = await decoder.GetDataMessages(default)
-            .Take(messageIds.Length)
-            .Select(m => new
-            {
-                m.header.Id,
-                Message = new SecsMessage(m.header.S, m.header.F, m.header.ReplyExpected)
-                {
-                    SecsItem = m.rootItem,
-                },
-            })
-            .ToListAsync();
-
-        foreach (var (id, index) in messageIds.Select((a, index) => (a, index)))
-        {
-            decodeMessages[index].Id.Should().Be(id);
-            decodeMessages[index].Message.Should().BeEquivalentTo(message);
-        }
+        var decoder = new PipeDecoder(pipe.Reader, 5000);
+        await pipe.Writer.WriteAsync(encodedBytes);
+        await pipe.Writer.CompleteAsync();
+        await CheckMessagesAsync(decoder, messageIds);
     }
 
     [Fact]
     public async Task Message_Can_Decode_From_Chunked_Sequence()
     {
         var messageIds = Enumerable.Range(start: 10001, count: 4).ToArray();
-        using var buffer = new ArrayPoolBufferWriter<byte>();
-
-        foreach (var id in messageIds)
-        {
-            SecsGem.EncodeMessage(message, id, deviceId: 0, buffer);
-        }
-        var encodedBytes = buffer.WrittenMemory;
+        var encodedBytes = EncodeMessages(messageIds);
 
         var pipe = new Pipe();
-        var decoder = new PipeDecoder(pipe.Reader, pipe.Writer);
-
-        _ = Task.Run(() =>
+        var decoder = new PipeDecoder(pipe.Reader, 5000);
+        var reading = CheckMessagesAsync(decoder, messageIds);
+        foreach (var chunk in new ChunkedReadOnlyMemory<byte>(encodedBytes, size: 23))
         {
-            Func<Task> act = () => decoder.StartAsync(default);
-            act.Should().NotThrowAsync();
-        });
+            await pipe.Writer.WriteAsync(chunk);
+            await Task.Yield();
+        }
 
-        _ = Task.Run(async () =>
+        await pipe.Writer.CompleteAsync();
+        await reading;
+    }
+
+    private ReadOnlyMemory<byte> EncodeMessages(int[] messageIds)
+    {
+        var frames = new ArrayBufferWriter<byte>();
+        foreach (var id in messageIds)
         {
-            var random = Random.Shared;
-            foreach (var chunk in new ChunkedReadOnlyMemory<byte>(encodedBytes, size: 23))
+            using var buffer = new ArrayPoolBufferWriter<byte>();
+            SecsGem.EncodeMessage(message, id, deviceId: 0, buffer);
+            frames.Write(buffer.WrittenSpan);
+        }
+
+        return frames.WrittenMemory;
+    }
+
+    private async Task CheckMessagesAsync(PipeDecoder decoder, int[] messageIds)
+    {
+        foreach (var id in messageIds)
+        {
+            var decoded = await decoder.ReadMessageAsync(default);
+            Assert.True(decoded.HasValue);
+            var header = decoded.Value.Header;
+            header.Id.Should().Be(id);
+            using var actual = new SecsMessage(header.S, header.F, header.ReplyExpected)
             {
-                await Task.Delay(200); //simulate a slow connection
-
-                if (random.Next() % 2 == 0)
-                {
-                    await decoder.Input.WriteAsync(ReadOnlyMemory<byte>.Empty);
-                }
-
-                await decoder.Input.WriteAsync(chunk);
-            }
-        });
-
-        var decodeMessages = await decoder.GetDataMessages(default)
-            .Take(messageIds.Length)
-            .Select(m => new
-            {
-                m.header.Id,
-                Message = new SecsMessage(m.header.S, m.header.F, m.header.ReplyExpected)
-                {
-                    SecsItem = m.rootItem,
-                },
-            })
-            .ToListAsync();
-
-        foreach (var (id, index) in messageIds.Select((a, index) => (a, index)))
-        {
-            decodeMessages[index].Id.Should().Be(id);
-            decodeMessages[index].Message.Should().BeEquivalentTo(message);
+                SecsItem = decoded.Value.RootItem,
+            };
+            actual.Should().BeEquivalentTo(message);
         }
     }
 }

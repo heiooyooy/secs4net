@@ -622,49 +622,17 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
     #region Sending
 
-    Task ISecsConnection.SendAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    bool ISecsConnection.TryGetSelectedLinkToken(out CancellationToken linkToken)
     {
         var link = Volatile.Read(ref _link);
-        if (link is null || link.IsClosing)
+        if (!IsDisposed && link is { IsSelected: true, IsClosing: false })
         {
-            throw new SocketException((int)SocketError.NotConnected);
+            linkToken = link.Cancellation;
+            return true;
         }
 
-        return SendFrameAsync(link, buffer, cancellation);
-    }
-
-    /// <summary>
-    /// Writes a frame only if the active connection is still the exact TCP/IP link identified by
-    /// <paramref name="linkToken"/> (SEMI E37 §§6.5, 8.2.6.8, 9.4.1). Never writes to a replacement
-    /// link, and surfaces closure of that link as cancellation of <paramref name="linkToken"/>.
-    /// </summary>
-    async Task ISecsConnection.SendOnLinkAsync(
-        ReadOnlyMemory<byte> buffer,
-        CancellationToken linkToken,
-        CancellationToken cancellation)
-    {
-        linkToken.ThrowIfCancellationRequested();
-        cancellation.ThrowIfCancellationRequested();
-
-        var link = Volatile.Read(ref _link);
-        if (link is null || link.Cancellation != linkToken)
-        {
-            linkToken.ThrowIfCancellationRequested();
-            throw new SecsException("The originating HSMS connection is no longer active.");
-        }
-
-        if (link.IsClosing)
-        {
-            await link.Closed.ConfigureAwait(false);
-            linkToken.ThrowIfCancellationRequested();
-        }
-
-        if (!link.IsSelected)
-        {
-            throw new SecsException("Device is not selected");
-        }
-
-        await SendFrameOnLinkAsync(link, buffer, cancellation).ConfigureAwait(false);
+        linkToken = default;
+        return false;
     }
 
     /// <summary>
@@ -690,9 +658,20 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         }
     }
 
-    private async Task SendFrameOnLinkAsync(HsmsLink link, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    /// <summary>
+    /// Writes a frame only if the active connection is still the exact TCP/IP link identified by
+    /// <paramref name="linkToken"/> (SEMI E37 §§6.5, 8.2.6.8, 9.4.1). Never writes to a replacement
+    /// link, and surfaces closure of that link as cancellation of <paramref name="linkToken"/>.
+    /// </summary>
+    async Task ISecsConnection.SendOnLinkAsync(
+        ReadOnlyMemory<byte> buffer,
+        CancellationToken linkToken,
+        CancellationToken cancellation)
     {
-        var linkToken = link.Cancellation;
+        linkToken.ThrowIfCancellationRequested();
+        cancellation.ThrowIfCancellationRequested();
+
+        var link = Volatile.Read(ref _link);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(linkToken, cancellation);
         var writeToken = linked.Token;
 
@@ -713,19 +692,21 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
             throw new OperationCanceledException(linkToken);
         }
 
-        var awaitLinkClose = false;
         try
         {
-            if (link.IsClosing)
+            if (link is null || link.Cancellation != linkToken)
             {
-                awaitLinkClose = true;
+                linkToken.ThrowIfCancellationRequested();
+                throw new SecsException("The originating HSMS connection is no longer active.");
             }
-            else if (!link.IsSelected)
+
+            if (!link.IsClosing && !IsDisposed)
             {
-                throw new SecsException("Device is not selected");
-            }
-            else
-            {
+                if (!link.IsSelected)
+                {
+                    throw new SecsException("Device is not selected");
+                }
+
                 await WriteFrameLockedAsync(link, buffer, writeToken).ConfigureAwait(false);
                 return;
             }
@@ -734,23 +715,17 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         {
             throw new OperationCanceledException(cancellation);
         }
-        catch (Exception) when (link.IsClosing)
+        catch (Exception) when (link?.Cancellation == linkToken && link.IsClosing)
         {
-            // CloseLink has begun (either externally or because WriteFrameLockedAsync failed on a
-            // broken socket). Release _sendLock first, then await link.Closed so linkToken is
-            // guaranteed cancelled before throwing OCE(linkToken).
-            awaitLinkClose = true;
+            // Wait outside the send lock until CloseLink has cancelled the originating token.
         }
         finally
         {
             ReleaseSendLock();
         }
 
-        if (awaitLinkClose)
-        {
-            await link.Closed.ConfigureAwait(false);
-            linkToken.ThrowIfCancellationRequested();
-        }
+        await link.Closed.ConfigureAwait(false);
+        throw new OperationCanceledException(linkToken);
     }
 
     private async Task WriteFrameLockedAsync(HsmsLink link, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)

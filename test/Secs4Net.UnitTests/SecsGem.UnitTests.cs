@@ -3,7 +3,9 @@ using FluentAssertions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Net.Sockets;
@@ -302,6 +304,116 @@ public class SecsGemUnitTests
         Assert.True(selected);
 
         await SendAsyncManyMessagesAtOnce(connection1, connection2, cts.Token);
+    }
+
+    private static async Task SelectAsync(HsmsConnection connection, TcpClient peer, CancellationToken cancellation)
+    {
+        var selected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.ConnectionChanged += (_, state) =>
+        {
+            if (state == ConnectionState.Selected)
+            {
+                selected.TrySetResult();
+            }
+        };
+        connection.Start(cancellation);
+        await peer.ConnectAsync(connection.IpAddress, connection.Port, cancellation);
+        var stream = peer.GetStream();
+        byte[] select = [0, 0, 0, 10, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 1];
+        await stream.WriteAsync(select, cancellation);
+        var response = new byte[14];
+        await stream.ReadExactlyAsync(response, cancellation);
+        Assert.Equal(2, response[9]);
+        await selected.Task.WaitAsync(cancellation);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SeparateEndsTheStreamWithoutAResponse(bool peerInitiates)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var connection = new HsmsConnection(OptionsPassive, Substitute.For<ISecsGemLogger>());
+        using var peer = new TcpClient();
+        await SelectAsync(connection, peer, cts.Token);
+        var stream = peer.GetStream();
+        byte[] separate = [0, 0, 0, 10, 0xff, 0xff, 0, 0, 0, 9, 0, 0, 0, 2];
+        if (peerInitiates)
+        {
+            await stream.WriteAsync(separate, cts.Token);
+        }
+        else
+        {
+            var first = connection.DisposeAsync().AsTask();
+            var second = connection.DisposeAsync().AsTask();
+            await Task.WhenAll(first, second).WaitAsync(cts.Token);
+            var frame = new byte[14];
+            await stream.ReadExactlyAsync(frame, cts.Token);
+            Assert.Equal(separate[..10], frame[..10]);
+        }
+
+        Assert.Equal(0, await stream.ReadAsync(new byte[1], cts.Token));
+    }
+
+    [Fact]
+    public async Task QueuedDataCannotPassSeparateDuringShutdown()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var logger = Substitute.For<ISecsGemLogger>();
+        await using var connection = new HsmsConnection(OptionsPassive, logger);
+        using var gem = new SecsGem(OptionsPassive, connection, logger);
+        using var peer = new TcpClient { ReceiveBufferSize = 4096 };
+        await SelectAsync(connection, peer, cts.Token);
+        var stream = peer.GetStream();
+        var link = connection.LinkToken;
+
+        // Prime the Windows send queue so the next frame holds the write lock until reads resume.
+        using var prime = new SecsMessage(6, 11, false) { SecsItem = B(new byte[512 * 1024]) };
+        await gem.SendOnLinkAsync(prime, link, cts.Token);
+        var prefix = new byte[78];
+        await stream.ReadExactlyAsync(prefix, cts.Token);
+        var unread = sizeof(int) + BinaryPrimitives.ReadInt32BigEndian(prefix) - prefix.Length;
+        var chunk = new byte[1024 * 1024];
+        var chunks = Enumerable.Range(0, 16).Select(_ => B(chunk)).ToArray();
+        using var large = new SecsMessage(6, 11, false) { SecsItem = L(chunks) };
+        using var small = new SecsMessage(1, 1, false);
+        var writing = gem.SendOnLinkAsync(large, link, cts.Token);
+        var queued = gem.SendOnLinkAsync(small, link, cts.Token);
+        Assert.False(writing.IsCompleted);
+        Assert.False(queued.IsCompleted);
+
+        var stopping = connection.DisposeAsync().AsTask();
+        using var received = new MemoryStream();
+        await stream.CopyToAsync(received, cts.Token);
+        await stopping.WaitAsync(cts.Token);
+        var cancelled = await Assert.ThrowsAsync<OperationCanceledException>(() => queued.WaitAsync(cts.Token));
+        Assert.Equal(link, cancelled.CancellationToken);
+        Assert.True(link.IsCancellationRequested);
+
+        var frame = received.GetBuffer().AsMemory(unread, (int)received.Length - unread);
+        try
+        {
+            await writing.WaitAsync(cts.Token);
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == link)
+        {
+            // TCP can deliver all bytes already submitted, even if the send was cancelled.
+            if (frame.Length >= 14)
+            {
+                var id = BinaryPrimitives.ReadInt32BigEndian(frame.Span[10..]);
+                using var expected = new ArrayPoolBufferWriter<byte>();
+                SecsGem.EncodeMessage(large, id, gem.DeviceId, expected);
+                Assert.True(expected.WrittenSpan.StartsWith(frame.Span));
+            }
+            return;
+        }
+
+        Assert.Equal(6, frame.Span[6]);
+        Assert.Equal(11, frame.Span[7]);
+        var length = sizeof(int) + BinaryPrimitives.ReadInt32BigEndian(frame.Span);
+        Assert.Equal(length + 14, frame.Length);
+        byte[] separateHeader = [0, 0, 0, 10, 0xff, 0xff, 0, 0, 0, 9];
+        Assert.Equal(separateHeader, frame.Slice(length, 10).ToArray());
     }
 
     private static async Task SendAsyncManyMessagesAtOnce(ISecsConnection connection1, ISecsConnection connection2, CancellationToken cancellation)

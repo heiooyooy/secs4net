@@ -4,7 +4,8 @@ This is the `hsms-ss` branch of [heiooyooy/secs4net](https://github.com/heiooyoo
 [mkjeff/secs4net](https://github.com/mkjeff/secs4net). Branch `base` mirrors upstream `base` and is never
 committed to; `hsms-ss` carries every local change. The changes started from upstream commit
 `6f540a7540fc7a531d1d526c04375f4b05a7641f`, the commit recorded in the official Secs4Net 3.1.0 NuGet
-package. Only `src/Secs4Net` is changed. `git diff base...hsms-ss` shows every local change.
+package. Local changes cover `src/Secs4Net` and
+`test/Secs4Net.UnitTests`. `git diff base...hsms-ss` shows every local change.
 
 This is not an official Secs4Net release. The package keeps the `Secs4Net` id and assembly version
 3.1.0.0 so that Secs4Net.Json and Secs4Net.Sml bind to it, and takes a fourth version part above
@@ -28,6 +29,27 @@ ALE_SecsGem must conform to SEMI E37 (HSMS) and E37.1 (HSMS-SS). Upstream 3.1.0 
 from outside the assembly; the change has to live here.
 
 ## What changed
+
+### 3.1.0.8
+
+- `SendAsync` selects one TCP link before encoding. Data writes check the selected link under the
+  send lock. A lost link cancels explicit sends with the original token and ends ordinary sends
+  with `SocketError.ConnectionReset`. Disposing `SecsGem` ends its readers and pending reply waits.
+- Only the sender of a W=1 primary owns its pending entry. A reply to a peer using the same System
+  Bytes leaves that entry intact (E37 §8.2.6.8). Replies must match the link, session, stream,
+  function and System Bytes with W=0 (E37 §§8.3.3.3, 9.4.1). S9F1/F3/F5/F7/F9/F11 must reference
+  the exact sent header in MHEAD or SHEAD (E37 §9.4.2.1, E5 §10.13). The fork also accepts a
+  matching S9F1 from a peer configured with a different Device ID.
+- A `MessageOut` logging failure after a write does not trigger a second reply.
+  `SecsMessage.ReceivedMessageLength` preserves the received header and text length in bytes
+  (E37 §§8.2.3–4) and is null for locally created messages.
+- Shutdown blocks further ordinary writes. Waiting for the send lock and writing Separate share
+  a one-second internal budget. The link closes immediately after Separate or on failure
+  (E37.1 §§7.3, 7.6). TCP may still deliver bytes already submitted when a send is cancelled.
+- Decoding normalizes every nonzero Boolean byte to true and rejects a List before allocating
+  its elements if fewer than two bytes per child remain (E5 §§9.2–9.3).
+
+### Earlier HSMS-SS changes
 
 Protocol behavior (`HsmsConnection.cs`, `PipeDecoder.cs`):
 
@@ -77,9 +99,6 @@ Other:
   checks read the raw bytes that 3.1.0's
   `MessageHeader` (an inline array) holds.
 
-Apart from those changes, Item encoding and decoding, `SecsGemOptions` and the reply-matching
-in `SecsGem` remain upstream code.
-
 ## Updating upstream
 
 Watch upstream releases on GitHub (Watch → Custom → Releases), or compare at any time:
@@ -104,14 +123,14 @@ To take a new upstream release:
 ## Packing
 
 ```powershell
-./pack.ps1                         # pack, then copy into ALE_SecsGem's LocalPackages if reachable
+./pack.ps1 -CopyTo D:\Atomwork_SVN\Turbo_ALE\Beta_Maintrunk\ALE_SecsGem\Packaging\LocalPackages
 ./pack.ps1 -CopyTo <feed folder>   # copy into another folder feed
 ./pack.ps1 -CopyTo ''              # pack only
 ```
 
 `pack.ps1` always packs into this repository's `LocalPackages` folder (ignored by git). It then copies
-the package into the `LocalPackages` folder at the root of ALE_SecsGem's repository, from which
-ALE_SecsGem restores it, when that folder exists; otherwise it says so and leaves the package here.
+the package into the folder specified by `-CopyTo` when that folder exists. Use the explicit
+`ALE_SecsGem/Packaging/LocalPackages` path above for the current ALE_SecsGem feed.
 It refuses to overwrite a package of the same version that already exists there with different
 content (`-Force` overrides), because consumers keep the version they restored first.
 Bump `<Version>` in `Secs4Net.csproj` on every change before packing: NuGet caches a package by id +

@@ -46,15 +46,35 @@ public sealed class SecsGem : ISecsGem, IDisposable
             AllowSynchronousContinuations = false,
         });
 
-    private sealed record PendingTransaction(MessageHeader SentHeader, CancellationToken LinkToken, string? MessageName)
+    private sealed record PendingTransaction(
+        MessageHeader SentHeader, CancellationToken LinkToken, string? MessageName, Action? ReplyMatched)
     {
         public TaskCompletionSource<SecsMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public CancellationTokenRegistration CancelOn(CancellationToken token)
+            => token.UnsafeRegister(Cancel, Completion);
+
+        public Timer StartTimer(int milliseconds)
+            => new(Expire, Completion, milliseconds, Timeout.Infinite);
+
+        private static void Cancel(object? state, CancellationToken token)
+        {
+            var completion = (TaskCompletionSource<SecsMessage>)state!;
+            completion.TrySetCanceled(token);
+        }
+
+        private static void Expire(object? state)
+        {
+            var completion = (TaskCompletionSource<SecsMessage>)state!;
+            completion.TrySetException(new TimeoutException());
+        }
     }
 
     private readonly ConcurrentDictionary<int, PendingTransaction> _replyExpectedMessages = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly CancellationToken _stopping;
     private int _recentlyMaxEncodedByteLength;
+    private long _receiveSequence;
 
     public SecsGem(IOptions<SecsGemOptions> secsGemOptions, ISecsConnection hsmsConnector, ISecsGemLogger logger)
     {
@@ -90,13 +110,15 @@ public sealed class SecsGem : ISecsGem, IDisposable
         SecsMessage message,
         int id,
         CancellationToken cancellation,
-        CancellationToken linkToken)
+        CancellationToken linkToken,
+        Action? replyMatched = null)
     {
         linkToken.ThrowIfCancellationRequested();
         cancellation.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStage) == DisposalComplete, this);
 
         PendingTransaction? pending = null;
+        CancellationTokenRegistration lost = default, cancelled = default, stopped = default;
         try
         {
             using (var buffer = new ArrayPoolBufferWriter<byte>(initialCapacity: _recentlyMaxEncodedByteLength))
@@ -105,7 +127,10 @@ public sealed class SecsGem : ISecsGem, IDisposable
                 var sentHeader = MemoryMarshal.Read<MessageHeader>(buffer.WrittenSpan[sizeof(int)..]);
                 if (sentHeader.ReplyExpected)
                 {
-                    var transaction = new PendingTransaction(sentHeader, linkToken, message.Name);
+                    var transaction = new PendingTransaction(sentHeader, linkToken, message.Name, replyMatched);
+                    lost = transaction.CancelOn(linkToken);
+                    cancelled = transaction.CancelOn(cancellation);
+                    stopped = transaction.CancelOn(_stopping);
                     if (!_replyExpectedMessages.TryAdd(id, transaction))
                     {
                         throw new SecsException($"Transaction 0x{id:X8} is already open.");
@@ -115,13 +140,29 @@ public sealed class SecsGem : ISecsGem, IDisposable
                     _stopping.ThrowIfCancellationRequested();
                 }
 
-                await _hsmsConnector.SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation).ConfigureAwait(false);
+                try
+                {
+                    await _hsmsConnector.SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation).ConfigureAwait(false);
+                }
+                catch when (pending is not null)
+                {
+                    // A peer can have received the entire primary before the local write completes.
+                    if (pending.Completion.TrySetCanceled() || pending.Completion.Task.IsCanceled)
+                    {
+                        throw;
+                    }
+
+                    return await pending.Completion.Task.ConfigureAwait(false);
+                }
                 if (buffer.WrittenCount > _recentlyMaxEncodedByteLength)
                 {
                     _recentlyMaxEncodedByteLength = buffer.WrittenCount;
                 }
             }
 
+            // E37 §9.4.1.2: start T3 after the write. All outcomes compete for the same
+            // completion, so cancellation cannot overtake a reply awaiting its continuation.
+            using var timer = pending?.StartTimer(T3);
             try
             {
                 _logger.MessageOut(message, id);
@@ -136,25 +177,16 @@ public sealed class SecsGem : ISecsGem, IDisposable
                 return null!;
             }
 
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(linkToken, cancellation, _stopping);
             try
             {
-                var timeout = TimeSpan.FromMilliseconds(T3);
-                return await pending.Completion.Task.WaitAsync(timeout, linked.Token).ConfigureAwait(false);
+                return await pending.Completion.Task.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (linkToken.IsCancellationRequested)
+            catch (TaskCanceledException ex)
             {
-                throw new OperationCanceledException(linkToken);
-            }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-            {
-                throw new OperationCanceledException(cancellation);
+                throw new OperationCanceledException(ex.CancellationToken);
             }
             catch (TimeoutException)
             {
-                linkToken.ThrowIfCancellationRequested();
-                cancellation.ThrowIfCancellationRequested();
-                _stopping.ThrowIfCancellationRequested();
                 _logger.Error($"T3 Timeout[id=0x{id:X8}]: {T3 / 1000} sec.");
                 throw new SecsTransactionTimeoutException(message, pending.SentHeader, Resources.T3Timeout);
             }
@@ -166,6 +198,10 @@ public sealed class SecsGem : ISecsGem, IDisposable
             {
                 _replyExpectedMessages.TryRemove(id, out _);
             }
+
+            lost.Dispose();
+            cancelled.Dispose();
+            stopped.Dispose();
         }
     }
 
@@ -190,11 +226,15 @@ public sealed class SecsGem : ISecsGem, IDisposable
     /// Sends a message only on the HSMS connection identified by <paramref name="linkToken"/>.
     /// If that connection has closed or is no longer active, the send is rejected without writing
     /// to any replacement connection (SEMI E37 §§6.5, 8.2.6.8, 9.4.1).
+    /// For a W=1 transaction, <paramref name="replyMatched"/> signals a matched reply
+    /// (including an abort or Stream 9 error) before the next primary can be published.
+    /// It runs on the receive loop and must not block or depend on the send continuation.
     /// </summary>
     public Task<SecsMessage> SendOnLinkAsync(
         SecsMessage message,
         CancellationToken linkToken,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default,
+        Action? replyMatched = null)
     {
         if (!linkToken.CanBeCanceled)
         {
@@ -203,7 +243,7 @@ public sealed class SecsGem : ISecsGem, IDisposable
                 nameof(linkToken));
         }
 
-        return SendDataMessageAsync(message, MessageIdGenerator.NewId(), cancellation, linkToken);
+        return SendDataMessageAsync(message, MessageIdGenerator.NewId(), cancellation, linkToken, replyMatched);
     }
 
     public IAsyncEnumerable<PrimaryMessageWrapper> GetPrimaryMessageAsync(CancellationToken cancellation = default)
@@ -216,6 +256,7 @@ public sealed class SecsGem : ISecsGem, IDisposable
         {
             ReceivedHeader = header,
             ReceivedMessageLength = received.MessageLength,
+            ReceiveSequence = ++_receiveSequence,
             LinkToken = received.LinkToken,
             SecsItem = received.RootItem,
         };
@@ -256,6 +297,10 @@ public sealed class SecsGem : ISecsGem, IDisposable
 
             msg.Name = pending.MessageName;
             delivered = HandleReplyMessage(pending.Completion, msg);
+            if (delivered)
+            {
+                pending.ReplyMatched?.Invoke();
+            }
         }
         catch (OperationCanceledException) when (received.LinkToken.IsCancellationRequested)
         {

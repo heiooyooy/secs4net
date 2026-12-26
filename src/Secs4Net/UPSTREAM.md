@@ -1,11 +1,11 @@
 # Secs4Net — HSMS-SS revision for ALE_SecsGem
 
-This is the `hsms-ss` branch of [heiooyooy/secs4net](https://github.com/heiooyooy/secs4net), a fork of
-[mkjeff/secs4net](https://github.com/mkjeff/secs4net). Branch `base` mirrors upstream `base` and is never
-committed to; `hsms-ss` carries every local change. The changes started from upstream commit
+This is the HSMS-SS revision of [heiooyooy/secs4net](https://github.com/heiooyooy/secs4net), a fork of
+[mkjeff/secs4net](https://github.com/mkjeff/secs4net). The package metadata identifies the exact
+source commit. The changes started from upstream commit
 `6f540a7540fc7a531d1d526c04375f4b05a7641f`, the commit recorded in the official Secs4Net 3.1.0 NuGet
 package. Local changes cover `src/Secs4Net` and
-`test/Secs4Net.UnitTests`. `git diff base...hsms-ss` shows every local change.
+`test/Secs4Net.UnitTests`.
 
 This is not an official Secs4Net release. The package keeps the `Secs4Net` id and assembly version
 3.1.0.0 so that Secs4Net.Json and Secs4Net.Sml bind to it, and takes a fourth version part above
@@ -29,6 +29,15 @@ ALE_SecsGem must conform to SEMI E37 (HSMS) and E37.1 (HSMS-SS). Upstream 3.1.0 
 from outside the assembly; the change has to live here.
 
 ## What changed
+
+### 3.1.0.9
+
+- A matched reply, T3 expiry and cancellation resolve one transaction exactly once (E37 §9.4.1).
+  A later link loss cannot replace a matched acknowledgement or rejection while the sender resumes.
+- The optional `SendOnLinkAsync` match notification runs before publication of the next inbound
+  primary. It lets a consumer order admission after its own processing of the reply while
+  the receive loop continues to correlate other transactions. `SecsMessage.ReceiveSequence`
+  distinguishes earlier messages still in the queue from messages received after that reply.
 
 ### 3.1.0.8
 

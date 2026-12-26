@@ -70,6 +70,12 @@ public partial class Item
                 return L();
             }
 
+            // SEMI E5 §§9.2–9.3: every child needs a format byte and at least one length byte.
+            if (bytes.Length < 2L * dataLength)
+            {
+                throw new SecsException($"Insufficient bytes for {dataLength} SECS-II List elements.");
+            }
+
             var items = new Item[dataLength];
             foreach (ref var subItem in items.AsSpan())
             {
@@ -88,7 +94,7 @@ public partial class Item
     internal static Item DecodeDataItem(SecsFormat format, in ReadOnlySequence<byte> bytes)
     {
         var length = (int)bytes.Length;
-        return (format, length) switch
+        var item = (format, length) switch
         {
             (SecsFormat.ASCII, 0) => A(),
             (SecsFormat.ASCII, >= 256) => A(ASCIIEncoding.GetString(bytes)),
@@ -147,6 +153,20 @@ public partial class Item
             (SecsFormat.U4, _) => U4(DecodeMemory<uint>(length, bytes)),
             _ => ThrowHelper(),
         };
+
+        // SEMI E5 §9.2.2: any nonzero byte is true. Normalize the raw bytes before reading them as bool.
+        if (format == SecsFormat.Boolean)
+        {
+            foreach (ref var value in item.GetMemory<byte>().Span)
+            {
+                if (value != 0)
+                {
+                    value = 1;
+                }
+            }
+        }
+
+        return item;
 
         [SkipLocalsInit]
         static string DecodePooledString(int length, in ReadOnlySequence<byte> bytes, Encoding encoding)

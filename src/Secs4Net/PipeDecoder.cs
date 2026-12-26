@@ -7,7 +7,7 @@ namespace Secs4Net;
 /// <summary>
 /// One HSMS message as received: its header and, for a data message with text, the decoded root item.
 /// </summary>
-internal readonly record struct DecodedMessage(MessageHeader Header, Item? RootItem, CancellationToken LinkToken = default);
+internal readonly record struct DecodedMessage(MessageHeader Header, Item? RootItem, uint MessageLength, CancellationToken LinkToken = default);
 
 /// <summary>
 /// Raised when the received byte stream breaks a rule of SEMI E37 / E37.1 that does not depend on the
@@ -86,7 +86,7 @@ internal sealed class PipeDecoder
 
         if (messageLength == HeaderSize)
         {
-            return new DecodedMessage(header, RootItem: null);
+            return new DecodedMessage(header, null, messageLength);
         }
 
         var text = message.Slice(HeaderSize);
@@ -106,7 +106,7 @@ internal sealed class PipeDecoder
                 $"The message text holds {text.Length} byte(s) after its root SECS-II item; Message Length does not match the text.");
         }
 
-        return new DecodedMessage(header, rootItem);
+        return new DecodedMessage(header, rootItem, messageLength);
     }
 
     /// <summary>

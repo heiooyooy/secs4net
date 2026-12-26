@@ -46,8 +46,14 @@ public sealed class SecsGem : ISecsGem, IDisposable
             AllowSynchronousContinuations = false,
         });
 
-    private readonly ConcurrentDictionary<int, (string? messageName, TaskCompletionSource<SecsMessage> completeSource)> _replyExpectedMessages = new();
-    private readonly CancellationTokenSource _cancellationSourceForDataMessageProcessing = new();
+    private sealed record PendingTransaction(MessageHeader SentHeader, CancellationToken LinkToken, string? MessageName)
+    {
+        public TaskCompletionSource<SecsMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private readonly ConcurrentDictionary<int, PendingTransaction> _replyExpectedMessages = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _stopping;
     private int _recentlyMaxEncodedByteLength;
 
     public SecsGem(IOptions<SecsGemOptions> secsGemOptions, ISecsConnection hsmsConnector, ISecsGemLogger logger)
@@ -60,69 +66,145 @@ public sealed class SecsGem : ISecsGem, IDisposable
         _hsmsConnector = hsmsConnector;
         _logger = logger;
 
+        _stopping = _lifetime.Token;
         Task.Run(async () =>
         {
-            var cancellationToken = _cancellationSourceForDataMessageProcessing.Token;
-            await foreach (var message in _hsmsConnector.GetDataMessages(cancellationToken).WithCancellation(cancellationToken).ConfigureAwait(false))
+            try
             {
-                await ProcessDataMessageAsync(message, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                await foreach (var message in _hsmsConnector.GetDataMessages(_stopping).ConfigureAwait(false))
+                {
+                    await ProcessDataMessageAsync(message, _stopping).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                _primaryMessageChannel.Writer.TryComplete();
             }
         });
     }
 
-    internal async Task<SecsMessage> SendDataMessageAsync(SecsMessage message, int id, CancellationToken cancellation)
+    internal async Task<SecsMessage> SendDataMessageAsync(
+        SecsMessage message,
+        int id,
+        CancellationToken cancellation,
+        CancellationToken linkToken)
     {
-        if (_hsmsConnector.State != ConnectionState.Selected)
-        {
-            throw new SecsException("Device is not selected");
-        }
+        linkToken.ThrowIfCancellationRequested();
+        cancellation.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStage) == DisposalComplete, this);
 
-        var token = new TaskCompletionSource<SecsMessage>();
-        if (message.ReplyExpected)
-        {
-            _replyExpectedMessages[id] = (message.Name, token);
-        }
-
+        PendingTransaction? pending = null;
         try
         {
             using (var buffer = new ArrayPoolBufferWriter<byte>(initialCapacity: _recentlyMaxEncodedByteLength))
             {
                 EncodeMessage(message, id, DeviceId, buffer);
-                await _hsmsConnector.SendAsync(buffer.WrittenMemory, cancellation).ConfigureAwait(false);
+                var sentHeader = MemoryMarshal.Read<MessageHeader>(buffer.WrittenSpan[sizeof(int)..]);
+                if (sentHeader.ReplyExpected)
+                {
+                    var transaction = new PendingTransaction(sentHeader, linkToken, message.Name);
+                    if (!_replyExpectedMessages.TryAdd(id, transaction))
+                    {
+                        throw new SecsException($"Transaction 0x{id:X8} is already open.");
+                    }
 
+                    pending = transaction;
+                    _stopping.ThrowIfCancellationRequested();
+                }
+
+                await _hsmsConnector.SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation).ConfigureAwait(false);
                 if (buffer.WrittenCount > _recentlyMaxEncodedByteLength)
                 {
                     _recentlyMaxEncodedByteLength = buffer.WrittenCount;
                 }
             }
 
-            _logger.MessageOut(message, id);
+            try
+            {
+                _logger.MessageOut(message, id);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"MessageOut failed after sending 0x{id:X8}: {ex}");
+            }
 
-            if (!message.ReplyExpected)
+            if (pending is null)
             {
                 return null!;
             }
 
-            return await token.Task.WaitAsync(TimeSpan.FromMilliseconds(T3), cancellation).ConfigureAwait(false);
-        }
-        catch (SocketException)
-        {
-            _hsmsConnector.Reconnect();
-            throw;
-        }
-        catch (TimeoutException)
-        {
-            _logger.Error($"T3 Timeout[id=0x{id:X8}]: {T3 / 1000} sec.");
-            throw new SecsTransactionTimeoutException(message, CreateHeader(message, id, DeviceId), Resources.T3Timeout);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(linkToken, cancellation, _stopping);
+            try
+            {
+                var timeout = TimeSpan.FromMilliseconds(T3);
+                return await pending.Completion.Task.WaitAsync(timeout, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (linkToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(linkToken);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellation);
+            }
+            catch (TimeoutException)
+            {
+                linkToken.ThrowIfCancellationRequested();
+                cancellation.ThrowIfCancellationRequested();
+                _stopping.ThrowIfCancellationRequested();
+                _logger.Error($"T3 Timeout[id=0x{id:X8}]: {T3 / 1000} sec.");
+                throw new SecsTransactionTimeoutException(message, pending.SentHeader, Resources.T3Timeout);
+            }
         }
         finally
         {
-            _replyExpectedMessages.TryRemove(id, out _);
+            // E37 §8.2.6.8: the peer can independently use the same System Bytes.
+            if (pending is not null)
+            {
+                _replyExpectedMessages.TryRemove(id, out _);
+            }
         }
     }
 
-    public Task<SecsMessage> SendAsync(SecsMessage message, CancellationToken cancellation = default)
-        => SendDataMessageAsync(message, MessageIdGenerator.NewId(), cancellation);
+    public async Task<SecsMessage> SendAsync(SecsMessage message, CancellationToken cancellation = default)
+    {
+        if (!_hsmsConnector.TryGetSelectedLinkToken(out var linkToken))
+        {
+            throw new SecsException("Device is not selected");
+        }
+
+        try
+        {
+            return await SendDataMessageAsync(message, MessageIdGenerator.NewId(), cancellation, linkToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == linkToken)
+        {
+            throw new SocketException((int)SocketError.ConnectionReset);
+        }
+    }
+
+    /// <summary>
+    /// Sends a message only on the HSMS connection identified by <paramref name="linkToken"/>.
+    /// If that connection has closed or is no longer active, the send is rejected without writing
+    /// to any replacement connection (SEMI E37 §§6.5, 8.2.6.8, 9.4.1).
+    /// </summary>
+    public Task<SecsMessage> SendOnLinkAsync(
+        SecsMessage message,
+        CancellationToken linkToken,
+        CancellationToken cancellation = default)
+    {
+        if (!linkToken.CanBeCanceled)
+        {
+            throw new ArgumentException(
+                "A link token from HsmsConnection.LinkToken or a received SecsMessage.LinkToken is required.",
+                nameof(linkToken));
+        }
+
+        return SendDataMessageAsync(message, MessageIdGenerator.NewId(), cancellation, linkToken);
+    }
 
     public IAsyncEnumerable<PrimaryMessageWrapper> GetPrimaryMessageAsync(CancellationToken cancellation = default)
         => _primaryMessageChannel.Reader.ReadAllAsync(cancellation);
@@ -130,65 +212,54 @@ public sealed class SecsGem : ISecsGem, IDisposable
     private async Task ProcessDataMessageAsync(DecodedMessage received, CancellationToken cancellation)
     {
         var header = received.Header;
-        var rootItem = received.RootItem;
         var msg = new SecsMessage(header.S, header.F, header.ReplyExpected)
         {
             ReceivedHeader = header,
+            ReceivedMessageLength = received.MessageLength,
             LinkToken = received.LinkToken,
-            SecsItem = rootItem,
+            SecsItem = received.RootItem,
         };
 
+        var delivered = false;
         try
         {
+            _logger.MessageIn(msg, header.Id);
             // SEMI E37.1 §8.1: an unrecognized Device ID is not a bad header; it is answered with S9F1
-            // (SEMI E5 §10.13). An S9F1 is never answered with another one.
+            // (SEMI E5 §10.13). An S9F1 is never answered with another one, and only on the originating link.
             if (header.DeviceId != DeviceId && !IsUnrecognizedDeviceIdError(header))
             {
-                _logger.MessageIn(msg, header.Id);
                 _logger.Warning("Received Unrecognized Device Id Message");
                 ReadOnlySpan<byte> headerBytes = header;
-                var s9f1 = new SecsMessage(9, 1, replyExpected: false)
+                using var s9f1 = new SecsMessage(9, 1, replyExpected: false)
                 {
                     Name = "Unrecognized Device Id",
                     SecsItem = Item.B([.. headerBytes]),
                 };
-                await SendDataMessageAsync(s9f1, MessageIdGenerator.NewId(), cancellation).ConfigureAwait(false);
+                await SendDataMessageAsync(s9f1, MessageIdGenerator.NewId(), cancellation, received.LinkToken).ConfigureAwait(false);
                 return;
             }
 
-            var id = header.Id;
-            if (header.F % 2 != 0)
+            if (header.S != 9 && header.F % 2 != 0)
             {
-                if (header.S != 9)
-                {
-                    //Primary message
-                    _logger.MessageIn(msg, header.Id);
-                    await _primaryMessageChannel.Writer.WriteAsync(new PrimaryMessageWrapper(this, msg, id), cancellation).ConfigureAwait(false);
-                    return;
-                }
-                // Error message
-                if (rootItem is { Format: not (SecsFormat.List or SecsFormat.ASCII or SecsFormat.JIS8) } dataItem
-                    && dataItem.GetMemory<byte>() is { Length: >= 10 } headerBytes)
-                {
-                    id = BinaryPrimitives.ReadInt32BigEndian(headerBytes.Span.Slice(6, 4));
-                }
-                else
-                {
-                    _logger.Warning("Received S9Fy message without primary message's header bytes.");
-                }
+                var wrapper = new PrimaryMessageWrapper(this, msg, header.Id);
+                await _primaryMessageChannel.Writer.WriteAsync(wrapper, cancellation).ConfigureAwait(false);
+                delivered = true;
+                return;
             }
 
-            // Secondary message
-            _logger.MessageIn(msg, id);
-            if (_replyExpectedMessages.TryGetValue(id, out var token))
+            var pending = MatchReply(received);
+            if (pending is null)
             {
-                msg.Name = token.messageName;
-                HandleReplyMessage(token.completeSource, msg);
+                _logger.Warning($"Unmatched S{header.S}F{header.F} [0x{header.Id:X8}].");
+                return;
             }
-            else
-            {
-                _logger.Warning($"Received unexpected secondary message[0x{id:X8}]. Maybe T3 timeout.");
-            }
+
+            msg.Name = pending.MessageName;
+            delivered = HandleReplyMessage(pending.Completion, msg);
+        }
+        catch (OperationCanceledException) when (received.LinkToken.IsCancellationRequested)
+        {
+            return;
         }
         catch (Exception ex)
         {
@@ -198,6 +269,58 @@ public sealed class SecsGem : ISecsGem, IDisposable
             }
             _logger.Error("Unhandled exception occurred when processing data message", msg, ex);
         }
+        finally
+        {
+            if (!delivered)
+            {
+                msg.Dispose();
+            }
+        }
+    }
+
+    private PendingTransaction? MatchReply(DecodedMessage received)
+    {
+        var header = received.Header;
+        if (header.ReplyExpected)
+        {
+            return null;
+        }
+
+        if (header.S == 9 && header.F != 0)
+        {
+            return MatchStream9Error(received);
+        }
+
+        // SEMI E37 §9.4.1: match the originating session, stream, function and System Bytes.
+        if (!_replyExpectedMessages.TryGetValue(header.Id, out var pending) || pending.LinkToken != received.LinkToken)
+        {
+            return null;
+        }
+
+        var sent = pending.SentHeader;
+        var sameSessionAndStream = header.DeviceId == sent.DeviceId && header.S == sent.S;
+        var isReplyOrAbort = header.F == sent.F + 1 || header.F == 0;
+        return sameSessionAndStream && isReplyOrAbort ? pending : null;
+    }
+
+    private PendingTransaction? MatchStream9Error(DecodedMessage received)
+    {
+        // SEMI E37 §9.4.2.1 and E5 §10.13: MHEAD/SHEAD identifies the transaction, not the outer header.
+        if (received.Header.F is not (1 or 3 or 5 or 7 or 9 or 11) ||
+            received.RootItem is not { Format: SecsFormat.Binary, Count: 10 } item)
+        {
+            return null;
+        }
+
+        var reference = item.GetMemory<byte>().Span;
+        var id = BinaryPrimitives.ReadInt32BigEndian(reference[6..]);
+        if (!_replyExpectedMessages.TryGetValue(id, out var pending) || pending.LinkToken != received.LinkToken)
+        {
+            return null;
+        }
+
+        var sent = pending.SentHeader;
+        return reference.SequenceEqual(sent) ? pending : null;
     }
 
     private static bool IsUnrecognizedDeviceIdError(MessageHeader header)
@@ -210,9 +333,8 @@ public sealed class SecsGem : ISecsGem, IDisposable
             throw new ObjectDisposedException(nameof(SecsGem));
         }
 
-        _cancellationSourceForDataMessageProcessing.Cancel();
-        _cancellationSourceForDataMessageProcessing.Dispose();
-        _replyExpectedMessages.Clear();
+        // A concurrent sender can still link the captured token. The source owns no timer or wait handle.
+        _lifetime.Cancel();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -244,46 +366,28 @@ public sealed class SecsGem : ISecsGem, IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void HandleReplyMessage(TaskCompletionSource<SecsMessage> source, SecsMessage secondaryMessage)
+    private static bool HandleReplyMessage(TaskCompletionSource<SecsMessage> source, SecsMessage secondaryMessage)
     {
         if (secondaryMessage.F == 0)
         {
-            source.TrySetException(new SecsException(secondaryMessage, Resources.SxF0));
-            return;
+            return source.TrySetException(new SecsException(secondaryMessage, Resources.SxF0));
         }
 
-        if (secondaryMessage.S == 9)
+        if (secondaryMessage.S != 9)
         {
-            switch (secondaryMessage.F)
-            {
-                case 1:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F1));
-                    break;
-                case 3:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F3));
-                    break;
-                case 5:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F5));
-                    break;
-                case 7:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F7));
-                    break;
-                case 9:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F9));
-                    break;
-                case 11:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F11));
-                    break;
-                case 13:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9F13));
-                    break;
-                default:
-                    source.TrySetException(new SecsException(secondaryMessage, Resources.S9Fy));
-                    break;
-            }
-            return;
+            return source.TrySetResult(secondaryMessage);
         }
 
-        source.TrySetResult(secondaryMessage);
+        var error = secondaryMessage.F switch
+        {
+            1 => Resources.S9F1,
+            3 => Resources.S9F3,
+            5 => Resources.S9F5,
+            7 => Resources.S9F7,
+            9 => Resources.S9F9,
+            11 => Resources.S9F11,
+            _ => Resources.S9Fy,
+        };
+        return source.TrySetException(new SecsException(secondaryMessage, error));
     }
 }

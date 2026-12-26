@@ -22,6 +22,9 @@ public sealed class SecsMessage : IDisposable
     /// <summary>Original HSMS header for a received message, including its system bytes.</summary>
     public MessageHeader? ReceivedHeader { get; init; }
 
+    /// <summary>HSMS Message Length in bytes (header and text), or null for a locally created message.</summary>
+    public uint? ReceivedMessageLength { get; internal init; }
+
     /// <summary>Cancelled when the TCP connection that received this message closes.</summary>
     public CancellationToken LinkToken { get; init; }
 

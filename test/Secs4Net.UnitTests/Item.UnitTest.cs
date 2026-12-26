@@ -390,6 +390,41 @@ public class ItemUnitTest
         item.Should().BeEquivalentTo(item2);
     }
 
+    [Theory]
+    [InlineData(4)]
+    [InlineData(1024)]
+    public void BooleanDecodeNormalizesNonzeroBytes(int length)
+    {
+        byte[] pattern = [0, 1, 2, 0xff];
+        var values = new byte[length];
+        for (var offset = 0; offset < length; offset += pattern.Length)
+        {
+            pattern.CopyTo(values, offset);
+        }
+
+        var bytes = new ReadOnlySequence<byte>(values);
+        using var decoded = DecodeDataItem(SecsFormat.Boolean, bytes);
+        var logicalValues = values.Select(value => value != 0).ToArray();
+        using var expected = Boolean(logicalValues);
+        Assert.Equal(logicalValues, decoded.GetMemory<bool>().ToArray());
+        Assert.Equal(expected, decoded);
+        Assert.Equal(expected.GetEncodedBytes(), decoded.GetEncodedBytes());
+    }
+
+    [Fact]
+    public void ListRequiresTwoBytesPerChildBeforeDecodingAnyChild()
+    {
+        byte[] encoded = [1, 2, 1, 0, 1, 0];
+        var truncated = new ReadOnlySequence<byte>(encoded.AsMemory(0, encoded.Length - 1));
+        Assert.Throws<SecsException>(() => DecodeFromFullBuffer(ref truncated));
+        Assert.Equal(3, truncated.Length);
+
+        var complete = new ReadOnlySequence<byte>(encoded);
+        using var list = DecodeFromFullBuffer(ref complete);
+        Assert.Equal(L(L(), L()), list);
+        Assert.True(complete.IsEmpty);
+    }
+
     [Fact]
     public void Item_With_MemoryOwner_Encode_Decode_Should_Be_Equivalent()
     {

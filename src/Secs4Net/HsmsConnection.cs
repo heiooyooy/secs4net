@@ -680,7 +680,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     async Task ISecsConnection.SendOnLinkAsync(
         ReadOnlyMemory<byte> buffer,
         CancellationToken linkToken,
-        CancellationToken cancellation)
+        CancellationToken cancellation,
+        Action? beforeWrite)
     {
         linkToken.ThrowIfCancellationRequested();
         cancellation.ThrowIfCancellationRequested();
@@ -716,6 +717,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 {
                     throw new SecsException("Device is not selected");
                 }
+
+                beforeWrite?.Invoke();
 
                 await WriteFrameLockedAsync(link, buffer, writeToken).ConfigureAwait(false);
                 return;

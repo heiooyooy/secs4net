@@ -106,6 +106,29 @@ public sealed class SecsGem : ISecsGem, IDisposable
         });
     }
 
+    /// <summary>
+    /// Optional admission check for Stream 9, including automatic S9F1. Runs under the
+    /// connection send lock immediately before writing. Must not block or mutate the message.
+    /// Returning false cancels the send without closing the connection.
+    /// </summary>
+    public Func<SecsMessage, bool>? CanWriteStream9 { get; init; }
+
+    private Action? GetWriteCheck(SecsMessage message)
+    {
+        if (message.S != 9 || CanWriteStream9 is null)
+        {
+            return null;
+        }
+
+        return () =>
+        {
+            if (!CanWriteStream9(message))
+            {
+                throw new OperationCanceledException("Stream 9 send suppressed before writing.");
+            }
+        };
+    }
+
     internal async Task<SecsMessage> SendDataMessageAsync(
         SecsMessage message,
         int id,
@@ -142,7 +165,8 @@ public sealed class SecsGem : ISecsGem, IDisposable
 
                 try
                 {
-                    await _hsmsConnector.SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation).ConfigureAwait(false);
+                    var beforeWrite = GetWriteCheck(message);
+                    await _hsmsConnector.SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation, beforeWrite).ConfigureAwait(false);
                 }
                 catch when (pending is not null)
                 {
@@ -276,7 +300,14 @@ public sealed class SecsGem : ISecsGem, IDisposable
                     Name = "Unrecognized Device Id",
                     SecsItem = Item.B([.. headerBytes]),
                 };
-                await SendDataMessageAsync(s9f1, MessageIdGenerator.NewId(), cancellation, received.LinkToken).ConfigureAwait(false);
+                try
+                {
+                    await SendDataMessageAsync(s9f1, MessageIdGenerator.NewId(), cancellation, received.LinkToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The link closed, the stack stopped or the application suppressed this notice.
+                }
                 return;
             }
 

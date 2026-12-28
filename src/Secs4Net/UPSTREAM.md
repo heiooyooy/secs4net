@@ -30,6 +30,13 @@ from outside the assembly; the change has to live here.
 
 ## What changed
 
+### 3.1.0.10
+
+- Optional `SecsGem.CanWriteStream9` applies to Stream 9 including automatic S9F1.
+  The connection checks it under the send lock before starting the frame. A denied send
+  is cancelled without writing, logging MessageOut or interrupting TCP. The callback
+  must only read published state and must never block.
+
 ### 3.1.0.9
 
 - A matched reply, T3 expiry and cancellation resolve one transaction exactly once (E37 §9.4.1).

@@ -31,7 +31,7 @@ public sealed class PipeConnection : ISecsConnection
         return !linkToken.IsCancellationRequested;
     }
 
-    async Task ISecsConnection.SendOnLinkAsync(ReadOnlyMemory<byte> source, CancellationToken linkToken, CancellationToken cancellation)
+    async Task ISecsConnection.SendOnLinkAsync(ReadOnlyMemory<byte> source, CancellationToken linkToken, CancellationToken cancellation, Action? beforeWrite)
     {
         if (linkToken != LinkToken)
         {
@@ -42,6 +42,8 @@ public sealed class PipeConnection : ISecsConnection
         await _sendLock.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
+            beforeWrite?.Invoke();
+
             _ = await _output.WriteAsync(source, cancellation).ConfigureAwait(false);
         }
         finally

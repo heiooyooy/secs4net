@@ -25,7 +25,7 @@ public sealed class SecsMessage : IDisposable
     /// <summary>HSMS Message Length in bytes (header and text), or null for a locally created message.</summary>
     public uint? ReceivedMessageLength { get; internal init; }
 
-    /// <summary>Receive order within this SecsGem instance. Zero for locally created messages.</summary>
+    /// <summary>Receive order within the originating HSMS connection. Zero for locally created messages.</summary>
     public long ReceiveSequence { get; internal init; }
 
     /// <summary>Cancelled when the TCP connection that received this message closes.</summary>

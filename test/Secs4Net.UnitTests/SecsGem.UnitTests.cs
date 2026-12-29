@@ -332,6 +332,239 @@ public class SecsGemUnitTests
     }
 
     [Fact]
+    public async Task TrySendReplyAsyncReportsDataAlreadyQueuedInConnectionChannel()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var blockerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logger = Substitute.For<ISecsGemLogger>();
+        logger.When(x => x.MessageIn(Arg.Is<SecsMessage>(m => m.S == 1 && m.F == 1), Arg.Any<int>()))
+            .Do(_ =>
+            {
+                blockerEntered.TrySetResult();
+                releaseBlocker.Task.Wait(cts.Token);
+            });
+
+        var port = GetAvailablePort();
+        var options = Options.Create(new SecsGemOptions
+        {
+            IsActive = false,
+            IpAddress = "127.0.0.1",
+            Port = port,
+            DeviceId = 0,
+            T3 = 10000,
+        });
+        await using var connection = new HsmsConnection(options, logger);
+        using var gem = new SecsGem(options, connection, logger);
+        using var peer = new TcpClient();
+        try
+        {
+            await SelectAsync(connection, peer, cts.Token);
+            var stream = peer.GetStream();
+            await using var incoming = gem.GetPrimaryMessageAsync(cts.Token).GetAsyncEnumerator();
+
+            await stream.WriteAsync(EncodeDataFrame(new SecsMessage(1, 13), id: 1), cts.Token);
+            Assert.True(await incoming.MoveNextAsync());
+            var s1f13 = incoming.Current;
+            Assert.Equal(1, s1f13.PrimaryMessage.ReceiveSequence);
+
+            // S1F1 stalls SecsGem.ProcessDataMessageAsync; Linktest.req proves HsmsConnection.ReceiveAsync
+            // already decoded and sequenced S1F3 into _dataMessageChannel ahead of the Linktest reply.
+            byte[] linktest = [0, 0, 0, 10, 0xff, 0xff, 0, 0, 0, 5, 0, 0, 0, 99];
+            byte[] batch = [
+                .. EncodeDataFrame(new SecsMessage(1, 1), id: 2),
+                .. EncodeDataFrame(new SecsMessage(1, 3), id: 3),
+                .. linktest,
+            ];
+            await stream.WriteAsync(batch, cts.Token);
+            await blockerEntered.Task.WaitAsync(cts.Token);
+            var linktestReply = new byte[14];
+            await stream.ReadExactlyAsync(linktestReply, cts.Token);
+            Assert.Equal(6, linktestReply[9]);
+
+            using var reply = new SecsMessage(1, 14, false) { SecsItem = L(B(0), L()) };
+            var first = await s1f13.TrySendReplyAsync(reply, cts.Token);
+            Assert.True(first.Sent);
+            Assert.Equal(3, first.ReceiveSequenceBeforeFinalWrite);
+
+            var duplicate = await s1f13.TrySendReplyAsync(reply, cts.Token);
+            Assert.False(duplicate.Sent);
+            Assert.Equal(0, duplicate.ReceiveSequenceBeforeFinalWrite);
+
+            releaseBlocker.TrySetResult();
+            Assert.True(await incoming.MoveNextAsync());
+            Assert.Equal(2, incoming.Current.PrimaryMessage.ReceiveSequence);
+            Assert.True(await incoming.MoveNextAsync());
+            Assert.Equal(3, incoming.Current.PrimaryMessage.ReceiveSequence);
+        }
+        finally
+        {
+            releaseBlocker.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task ReceiveSequenceResetsOnReplacementTcpConnection()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = GetAvailablePort();
+        var options = Options.Create(new SecsGemOptions
+        {
+            IsActive = false,
+            IpAddress = "127.0.0.1",
+            Port = port,
+            DeviceId = 0,
+            T3 = 10000,
+        });
+        await using var connection = new HsmsConnection(options, Substitute.For<ISecsGemLogger>());
+        using var gem = new SecsGem(options, connection, Substitute.For<ISecsGemLogger>());
+        await using var incoming = gem.GetPrimaryMessageAsync(cts.Token).GetAsyncEnumerator();
+
+        var firstSelected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dropped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondSelected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var selectedCount = 0;
+        connection.ConnectionChanged += (_, state) =>
+        {
+            if (state == ConnectionState.Selected)
+            {
+                if (Interlocked.Increment(ref selectedCount) == 1) firstSelected.TrySetResult();
+                else secondSelected.TrySetResult();
+            }
+            else if (state == ConnectionState.Retry)
+            {
+                dropped.TrySetResult();
+            }
+        };
+        connection.Start(cts.Token);
+
+        using (var firstPeer = new TcpClient())
+        {
+            await SelectExistingConnectionAsync(firstPeer, connection, firstSelected.Task, cts.Token);
+            var stream = firstPeer.GetStream();
+            byte[] frames = [.. EncodeDataFrame(new SecsMessage(1, 1), 1), .. EncodeDataFrame(new SecsMessage(1, 1), 2)];
+            await stream.WriteAsync(frames, cts.Token);
+            Assert.True(await incoming.MoveNextAsync());
+            Assert.Equal(1, incoming.Current.PrimaryMessage.ReceiveSequence);
+            Assert.True(await incoming.MoveNextAsync());
+            Assert.Equal(2, incoming.Current.PrimaryMessage.ReceiveSequence);
+        }
+
+        await dropped.Task.WaitAsync(cts.Token);
+
+        using var secondPeer = new TcpClient();
+        await SelectExistingConnectionAsync(secondPeer, connection, secondSelected.Task, cts.Token);
+        await secondPeer.GetStream().WriteAsync(EncodeDataFrame(new SecsMessage(1, 1), 3), cts.Token);
+        Assert.True(await incoming.MoveNextAsync());
+        Assert.Equal(1, incoming.Current.PrimaryMessage.ReceiveSequence);
+    }
+
+    [Fact]
+    public async Task TrySendReplyAsyncPreservesFinalWriteReceiveSequenceFromConnection()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var connection = new MultiWriteSequenceConnection();
+        using var gem = new SecsGem(OptionsPassive, connection, Substitute.For<ISecsGemLogger>());
+        await using var incoming = gem.GetPrimaryMessageAsync(cts.Token).GetAsyncEnumerator();
+
+        connection.EnqueuePrimary(new MessageHeader { DeviceId = 0, S = 1, F = 13, ReplyExpected = true, Id = 7 });
+        Assert.True(await incoming.MoveNextAsync());
+        var wrapper = incoming.Current;
+        Assert.Equal(1, wrapper.PrimaryMessage.ReceiveSequence);
+
+        // Simulate a frame arriving between chunk 1 and chunk 2 of the reply write.
+        connection.OnBeforeSecondChunk = () =>
+            connection.EnqueuePrimary(new MessageHeader { DeviceId = 0, S = 1, F = 3, ReplyExpected = true, Id = 8 });
+
+        using var reply = new SecsMessage(1, 14, false) { SecsItem = L(B(0), L()) };
+        var result = await wrapper.TrySendReplyAsync(reply, cts.Token);
+        Assert.True(result.Sent);
+        Assert.Equal(2, result.ReceiveSequenceBeforeFinalWrite);
+
+        Assert.True(await incoming.MoveNextAsync());
+        Assert.Equal(2, incoming.Current.PrimaryMessage.ReceiveSequence);
+    }
+
+    private static byte[] EncodeDataFrame(SecsMessage message, int id)
+    {
+        using var buffer = new ArrayPoolBufferWriter<byte>();
+        SecsGem.EncodeMessage(message, id, deviceId: 0, buffer);
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    private static int GetAvailablePort()
+    {
+        using var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static async Task SelectExistingConnectionAsync(
+        TcpClient peer,
+        HsmsConnection connection,
+        Task selectedTask,
+        CancellationToken cancellation)
+    {
+        await peer.ConnectAsync(connection.IpAddress, connection.Port, cancellation);
+        var stream = peer.GetStream();
+        byte[] select = [0, 0, 0, 10, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 1];
+        await stream.WriteAsync(select, cancellation);
+        var response = new byte[14];
+        await stream.ReadExactlyAsync(response, cancellation);
+        Assert.Equal(2, response[9]);
+        await selectedTask.WaitAsync(cancellation);
+    }
+
+    private sealed class MultiWriteSequenceConnection : ISecsConnection
+    {
+        private readonly System.Threading.Channels.Channel<DecodedMessage> _inbound =
+            System.Threading.Channels.Channel.CreateUnbounded<DecodedMessage>();
+        private readonly CancellationTokenSource _link = new();
+        private long _receiveSequence;
+
+        public Action? OnBeforeSecondChunk { get; set; }
+
+        public void EnqueuePrimary(MessageHeader header)
+        {
+            var seq = Interlocked.Increment(ref _receiveSequence);
+            _inbound.Writer.TryWrite(new DecodedMessage(header, null, 10, _link.Token, seq));
+        }
+
+        bool ISecsConnection.TryGetSelectedLinkToken(out CancellationToken linkToken)
+        {
+            linkToken = _link.Token;
+            return !linkToken.IsCancellationRequested;
+        }
+
+        Task<long> ISecsConnection.SendOnLinkAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken linkToken,
+            CancellationToken cancellationToken,
+            Action? beforeWrite)
+        {
+            beforeWrite?.Invoke();
+            // Simulate chunk 1 sample, mid-frame arrival, and chunk 2 (final) sample.
+            _ = Interlocked.Read(ref _receiveSequence);
+            OnBeforeSecondChunk?.Invoke();
+            var finalSample = Interlocked.Read(ref _receiveSequence);
+            return Task.FromResult(finalSample);
+        }
+
+        IAsyncEnumerable<DecodedMessage> ISecsConnection.GetDataMessages(CancellationToken cancellation)
+            => _inbound.Reader.ReadAllAsync(cancellation);
+
+        public event EventHandler<ConnectionState>? ConnectionChanged { add { } remove { } }
+        public ConnectionState State => ConnectionState.Selected;
+        public bool IsActive => false;
+        public System.Net.IPAddress IpAddress => System.Net.IPAddress.Loopback;
+        public int Port => 0;
+        public string DeviceIpAddress => string.Empty;
+        public bool LinkTestEnabled { get; set; }
+        public void Start(CancellationToken cancellation) { }
+        public void Reconnect() => _link.Cancel();
+    }
+
+    [Fact]
     public async Task DisposingSecsGemEndsIdleReaderAndPendingTransaction()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));

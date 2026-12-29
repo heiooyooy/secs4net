@@ -14,6 +14,7 @@ public sealed class PipeConnection : ISecsConnection
     private readonly PipeDecoder _decoder;
     private readonly PipeWriter _output;
     private readonly CancellationTokenSource _link = new();
+    private long _receiveSequence;
 
     public CancellationToken LinkToken => _link.Token;
 
@@ -31,7 +32,7 @@ public sealed class PipeConnection : ISecsConnection
         return !linkToken.IsCancellationRequested;
     }
 
-    async Task ISecsConnection.SendOnLinkAsync(ReadOnlyMemory<byte> source, CancellationToken linkToken, CancellationToken cancellation, Action? beforeWrite)
+    async Task<long> ISecsConnection.SendOnLinkAsync(ReadOnlyMemory<byte> source, CancellationToken linkToken, CancellationToken cancellation, Action? beforeWrite)
     {
         if (linkToken != LinkToken)
         {
@@ -44,7 +45,9 @@ public sealed class PipeConnection : ISecsConnection
         {
             beforeWrite?.Invoke();
 
+            var receiveSequenceBeforeWrite = Interlocked.Read(ref _receiveSequence);
             _ = await _output.WriteAsync(source, cancellation).ConfigureAwait(false);
+            return receiveSequenceBeforeWrite;
         }
         finally
         {
@@ -56,7 +59,8 @@ public sealed class PipeConnection : ISecsConnection
     {
         while (await _decoder.ReadMessageAsync(cancellation).ConfigureAwait(false) is { } message)
         {
-            yield return message with { LinkToken = LinkToken };
+            var receiveSequence = Interlocked.Increment(ref _receiveSequence);
+            yield return message with { LinkToken = LinkToken, ReceiveSequence = receiveSequence };
         }
     }
 

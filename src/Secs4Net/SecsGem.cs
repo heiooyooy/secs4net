@@ -74,7 +74,8 @@ public sealed class SecsGem : ISecsGem, IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly CancellationToken _stopping;
     private int _recentlyMaxEncodedByteLength;
-    private long _receiveSequence;
+
+    private readonly record struct SentDataMessage(SecsMessage Reply, long ReceiveSequenceBeforeFinalWrite);
 
     public SecsGem(IOptions<SecsGemOptions> secsGemOptions, ISecsConnection hsmsConnector, ISecsGemLogger logger)
     {
@@ -136,12 +137,34 @@ public sealed class SecsGem : ISecsGem, IDisposable
         CancellationToken linkToken,
         Action? replyMatched = null)
     {
+        var sent = await SendDataMessageCoreAsync(message, id, cancellation, linkToken, replyMatched).ConfigureAwait(false);
+        return sent.Reply;
+    }
+
+    internal async Task<long> SendReplyMessageAsync(
+        SecsMessage message,
+        int id,
+        CancellationToken cancellation,
+        CancellationToken linkToken)
+    {
+        var sent = await SendDataMessageCoreAsync(message, id, cancellation, linkToken).ConfigureAwait(false);
+        return sent.ReceiveSequenceBeforeFinalWrite;
+    }
+
+    private async Task<SentDataMessage> SendDataMessageCoreAsync(
+        SecsMessage message,
+        int id,
+        CancellationToken cancellation,
+        CancellationToken linkToken,
+        Action? replyMatched = null)
+    {
         linkToken.ThrowIfCancellationRequested();
         cancellation.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStage) == DisposalComplete, this);
 
         PendingTransaction? pending = null;
         CancellationTokenRegistration lost = default, cancelled = default, stopped = default;
+        long receiveSequenceBeforeFinalWrite;
         try
         {
             using (var buffer = new ArrayPoolBufferWriter<byte>(initialCapacity: _recentlyMaxEncodedByteLength))
@@ -166,7 +189,9 @@ public sealed class SecsGem : ISecsGem, IDisposable
                 try
                 {
                     var beforeWrite = GetWriteCheck(message);
-                    await _hsmsConnector.SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation, beforeWrite).ConfigureAwait(false);
+                    receiveSequenceBeforeFinalWrite = await _hsmsConnector
+                        .SendOnLinkAsync(buffer.WrittenMemory, linkToken, cancellation, beforeWrite)
+                        .ConfigureAwait(false);
                 }
                 catch when (pending is not null)
                 {
@@ -176,7 +201,8 @@ public sealed class SecsGem : ISecsGem, IDisposable
                         throw;
                     }
 
-                    return await pending.Completion.Task.ConfigureAwait(false);
+                    var matchedReply = await pending.Completion.Task.ConfigureAwait(false);
+                    return new SentDataMessage(matchedReply, 0);
                 }
                 if (buffer.WrittenCount > _recentlyMaxEncodedByteLength)
                 {
@@ -198,12 +224,13 @@ public sealed class SecsGem : ISecsGem, IDisposable
 
             if (pending is null)
             {
-                return null!;
+                return new SentDataMessage(null!, receiveSequenceBeforeFinalWrite);
             }
 
             try
             {
-                return await pending.Completion.Task.ConfigureAwait(false);
+                var reply = await pending.Completion.Task.ConfigureAwait(false);
+                return new SentDataMessage(reply, receiveSequenceBeforeFinalWrite);
             }
             catch (TaskCanceledException ex)
             {
@@ -280,7 +307,7 @@ public sealed class SecsGem : ISecsGem, IDisposable
         {
             ReceivedHeader = header,
             ReceivedMessageLength = received.MessageLength,
-            ReceiveSequence = ++_receiveSequence,
+            ReceiveSequence = received.ReceiveSequence,
             LinkToken = received.LinkToken,
             SecsItem = received.RootItem,
         };

@@ -30,6 +30,20 @@ from outside the assembly; the change has to live here.
 
 ## What changed
 
+### 3.1.0.11
+
+- `SecsMessage.ReceiveSequence` is now assigned per TCP connection inside `HsmsConnection` as soon
+  as a data frame is decoded and verified in SELECTED, before entering the internal data-message
+  channel.
+- `HsmsConnection` samples the link's latest `ReceiveSequence` immediately before each
+  `Socket.SendAsync` call while writing a frame, and `PrimaryMessageWrapper.TrySendReplyAsync`
+  returns a `ReplySendResult` containing both `Sent` and `ReceiveSequenceBeforeFinalWrite` (the
+  sample taken immediately before the final socket write of the frame). `TryReplyAsync` remains
+  unchanged as a thin wrapper. This lets consumers exclude inbound messages already received before
+  the final write of a reply (including across internal channel backlog or partial writes), while
+  still admitting messages sent by the peer upon receiving that reply. Events racing inside the
+  final `Socket.SendAsync` call itself remain indistinguishable at the socket API boundary.
+
 ### 3.1.0.10
 
 - Optional `SecsGem.CanWriteStream9` applies to Stream 9 including automatic S9F1.

@@ -342,7 +342,12 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return;
             }
 
-            await _dataMessageChannel.Writer.WriteAsync(message with { LinkToken = link.Cancellation }, link.Cancellation).ConfigureAwait(false);
+            var sequenced = message with
+            {
+                LinkToken = link.Cancellation,
+                ReceiveSequence = link.NextReceiveSequence(),
+            };
+            await _dataMessageChannel.Writer.WriteAsync(sequenced, link.Cancellation).ConfigureAwait(false);
             return;
         }
 
@@ -663,7 +668,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 return false;
             }
 
-            await WriteFrameLockedAsync(link, buffer, cancellation).ConfigureAwait(false);
+            _ = await WriteFrameLockedAsync(link, buffer, cancellation).ConfigureAwait(false);
             return true;
         }
         finally
@@ -676,8 +681,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     /// Writes a frame only if the active connection is still the exact TCP/IP link identified by
     /// <paramref name="linkToken"/> (SEMI E37 §§6.5, 8.2.6.8, 9.4.1). Never writes to a replacement
     /// link, and surfaces closure of that link as cancellation of <paramref name="linkToken"/>.
+    /// Returns the link's latest receive sequence sampled immediately before the final socket write.
     /// </summary>
-    async Task ISecsConnection.SendOnLinkAsync(
+    async Task<long> ISecsConnection.SendOnLinkAsync(
         ReadOnlyMemory<byte> buffer,
         CancellationToken linkToken,
         CancellationToken cancellation,
@@ -720,8 +726,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
                 beforeWrite?.Invoke();
 
-                await WriteFrameLockedAsync(link, buffer, writeToken).ConfigureAwait(false);
-                return;
+                return await WriteFrameLockedAsync(link, buffer, writeToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -741,13 +746,15 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         throw new OperationCanceledException(linkToken);
     }
 
-    private async Task WriteFrameLockedAsync(HsmsLink link, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
+    private async Task<long> WriteFrameLockedAsync(HsmsLink link, ReadOnlyMemory<byte> buffer, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
+        long receiveSequenceBeforeFinalWrite = 0;
         try
         {
             while (!buffer.IsEmpty)
             {
+                receiveSequenceBeforeFinalWrite = link.CurrentReceiveSequence;
                 var length = await link.Socket.SendAsync(buffer, SocketFlags.None, cancellation).ConfigureAwait(false);
                 if (length == 0)
                 {
@@ -756,6 +763,8 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
 
                 buffer = buffer[length..];
             }
+
+            return receiveSequenceBeforeFinalWrite;
         }
         catch
         {
@@ -784,7 +793,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 }
 
                 var frame = EncodeControlMessage(MessageType.SeparateRequest, MessageIdGenerator.NewId(), 0);
-                await WriteFrameLockedAsync(link, frame, separateToken).ConfigureAwait(false);
+                _ = await WriteFrameLockedAsync(link, frame, separateToken).ConfigureAwait(false);
                 return true;
             }
             finally
@@ -852,6 +861,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         private readonly ConcurrentDictionary<int, OpenControlTransaction> _openTransactions = new();
         private volatile bool _isSelected;
         private int _closing;
+        private long _receiveSequence;
 
         public Socket Socket { get; } = socket;
         public PipeReader Reader { get; } = reader;
@@ -859,6 +869,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         public Task Closed => _closed.Task;
         public bool IsSelected => _isSelected;
         public bool IsClosing => Volatile.Read(ref _closing) != 0;
+        public long CurrentReceiveSequence => Interlocked.Read(ref _receiveSequence);
+
+        public long NextReceiveSequence() => Interlocked.Increment(ref _receiveSequence);
 
         public void MarkSelected() => _isSelected = true;
 

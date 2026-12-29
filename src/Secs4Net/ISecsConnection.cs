@@ -41,6 +41,6 @@ public interface ISecsConnection
     void Reconnect();
 
     internal bool TryGetSelectedLinkToken(out CancellationToken linkToken);
-    internal Task SendOnLinkAsync(ReadOnlyMemory<byte> buffer, CancellationToken linkToken, CancellationToken cancellationToken, Action? beforeWrite);
+    internal Task<long> SendOnLinkAsync(ReadOnlyMemory<byte> buffer, CancellationToken linkToken, CancellationToken cancellationToken, Action? beforeWrite);
     internal IAsyncEnumerable<DecodedMessage> GetDataMessages(CancellationToken cancellation);
 }

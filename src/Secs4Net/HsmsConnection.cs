@@ -251,7 +251,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
         }
 
         // A connection accepted or connected while DisposeAsync runs is closed as soon as it exists.
-        using var disposal = _lifetime.Token.Register(() => CloseLink(link, "The HSMS connection is being disposed."));
+        using var disposal = _lifetime.Token.Register(() => CloseLink(link, "The HSMS connection is being disposed.", CloseSeverity.Info));
         var receiving = Task.Run(() => ReceiveAsync(link));
         var t7 = Task.Run(() => EnforceT7Async(link));
         if (IsActive)
@@ -304,7 +304,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 var message = await decoder.ReadMessageAsync(link.Cancellation).ConfigureAwait(false);
                 if (message is null)
                 {
-                    CloseLink(link, "The remote entity closed the TCP/IP connection.");
+                    CloseLink(link, "The remote entity closed the TCP/IP connection.", CloseSeverity.Warning);
                     return;
                 }
 
@@ -366,7 +366,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 break;
             case MessageType.SeparateRequest:
                 // E37.1 §7.6: after receiving Separate.req the entity closes the TCP/IP connection.
-                CloseLink(link, "Separate.req received.");
+                CloseLink(link, "Separate.req received.", CloseSeverity.Info);
                 break;
             case MessageType.Deselect_req:
             case MessageType.Deselect_rsp:
@@ -593,7 +593,9 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
     /// Ends a connection: E37 §9.1.1 and E37.1 Tables 1/2 — a communications failure closes the TCP/IP
     /// connection. The first call for a connection wins; later triggers for the same connection are ignored.
     /// </summary>
-    private void CloseLink(HsmsLink link, string reason)
+    private enum CloseSeverity { Info, Warning, Error }
+
+    private void CloseLink(HsmsLink link, string reason, CloseSeverity severity = CloseSeverity.Error)
     {
         var shouldClose = false;
         try
@@ -606,7 +608,20 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 }
 
                 shouldClose = true;
-                _logger.Error($"Closing HSMS connection: {reason}");
+                var message = $"Closing HSMS connection: {reason}";
+                switch (severity)
+                {
+                    case CloseSeverity.Info:
+                        _logger.Info(message);
+                        break;
+                    case CloseSeverity.Warning:
+                        _logger.Warning(message);
+                        break;
+                    default:
+                        _logger.Error(message);
+                        break;
+                }
+
                 if (ReferenceEquals(Volatile.Read(ref _link), link))
                 {
                     ChangeState(ConnectionState.Retry);
@@ -835,7 +850,7 @@ public sealed class HsmsConnection : ISecsConnection, IAsyncDisposable
                 separated = await TrySendSeparateAsync(link).ConfigureAwait(false);
             }
 
-            CloseLink(link, "The HSMS connection is being disposed.");
+            CloseLink(link, "The HSMS connection is being disposed.", CloseSeverity.Info);
             if (separated)
             {
                 _logger.Info("Sent Control Message: " + MessageType.SeparateRequest);

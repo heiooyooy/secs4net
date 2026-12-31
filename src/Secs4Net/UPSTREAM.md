@@ -30,6 +30,12 @@ from outside the assembly; the change has to live here.
 
 ## What changed
 
+### 3.1.0.12
+
+- Log peer Separate.req and local disposal at Info, and TCP EOF without Separate.req at Warning.
+  Protocol errors, timeouts and I/O failures remain errors. Only diagnostic severity changed.
+  Connection teardown still follows E37.1 section 7.6.
+
 ### 3.1.0.11
 
 - `SecsMessage.ReceiveSequence` is now assigned per TCP connection inside `HsmsConnection` as soon

@@ -639,7 +639,8 @@ public class SecsGemUnitTests
     public async Task SeparateEndsTheStreamWithoutAResponse(bool peerInitiates)
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await using var connection = new HsmsConnection(OptionsPassive, Substitute.For<ISecsGemLogger>());
+        var logger = Substitute.For<ISecsGemLogger>();
+        await using var connection = new HsmsConnection(OptionsPassive, logger);
         using var peer = new TcpClient();
         await SelectAsync(connection, peer, cts.Token);
         var stream = peer.GetStream();
@@ -659,6 +660,37 @@ public class SecsGemUnitTests
         }
 
         Assert.Equal(0, await stream.ReadAsync(new byte[1], cts.Token));
+        logger.Received().Info(Arg.Is<string>(m => m.StartsWith("Closing HSMS connection:")));
+        logger.DidNotReceive().Error(Arg.Any<string>());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnexpectedClosePreservesDiagnosticSeverity(bool protocolViolation)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var logger = Substitute.For<ISecsGemLogger>();
+        await using var connection = new HsmsConnection(OptionsPassive, logger);
+        using var peer = new TcpClient();
+        await SelectAsync(connection, peer, cts.Token);
+        var stream = peer.GetStream();
+        if (protocolViolation)
+        {
+            // A second Select.req in SELECTED violates E37.1 §7.1.1.
+            byte[] select = [0, 0, 0, 10, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 2];
+            await stream.WriteAsync(select, cts.Token);
+        }
+        else
+        {
+            peer.Client.Shutdown(SocketShutdown.Send);
+        }
+
+        Assert.Equal(0, await stream.ReadAsync(new byte[1], cts.Token));
+        if (protocolViolation)
+            logger.Received().Error(Arg.Is<string>(m => m.Contains("Select.req")));
+        else
+            logger.Received().Warning(Arg.Is<string>(m => m.Contains("TCP/IP")));
     }
 
     [Fact]
